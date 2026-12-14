@@ -886,24 +886,49 @@
 
     function loadReview(id, value) {
         if (!value) return reviews.delete(id);
-        reviews.set(id, { removed: new Set(value.removed), favorites: new Set(value.favorites) });
+        reviews.set(id, {
+            removed: new Set(value.removed), favorites: new Set(value.favorites), bsrHistory: value.bsrHistory,
+        });
     }
 
-    async function changeReview(id, asin, list, selected) {
+    async function updateReview(id, edit) {
         // Share the results lock with run deletion. Scans can keep updating the product records.
         await navigator.locks.request(resultFilterPrefix + id, async () => {
             if (!await storage.getBytesInUse(prefix + id)) throw new Error("This saved run is unavailable.");
             const key = reviewPrefix + id;
             const review = (await storage.get(key))[key] || {};
-            const entries = new Set(review[list]);
-            if (selected) entries.add(asin);
-            else entries.delete(asin);
-            review[list] = [...entries];
+            edit(review);
             await storage.set({ [key]: review });
         });
     }
 
+    function changeReview(id, asin, list, selected) {
+        return updateReview(id, review => {
+            const entries = new Set(review[list]);
+            if (selected) entries.add(asin);
+            else entries.delete(asin);
+            review[list] = [...entries];
+        });
+    }
+
+    async function updateBsr(id, product) {
+        const response = await requestListingDetails(product, new AbortController().signal, true);
+        if (response?.error) throw new Error(response.error.message || "Listing request failed.");
+        const rank = Number(response?.result?.rank);
+        if (!Number.isSafeInteger(rank) || rank <= 0) throw new Error("Amazon returned no BSR for this listing.");
+        const checkedAt = Date.now();
+        await updateReview(id, review => {
+            const histories = review.bsrHistory ??= {};
+            const history = histories[product.asin] ??= [];
+            if (!history.length && product.details?.rank > 0) {
+                history.push({ rank: product.details.rank });
+            }
+            history.push({ rank, checkedAt });
+        });
+    }
+
     async function init() {
+        resultsView.onUpdateBsr = updateBsr;
         resultsView.onReview = changeReview;
         $("skip-keywords").append(keywordSkips.createEditor().element);
         $("skipped-listings").append(skippedReview.element);

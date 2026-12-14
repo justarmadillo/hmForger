@@ -196,6 +196,17 @@
         <button value="delete">Delete run</button>
     </form>
 </dialog>
+<dialog id="bsr-history" aria-labelledby="bsr-heading">
+    <form method="dialog" class="section-heading">
+        <h2 id="bsr-heading">BSR history</h2>
+        <button>Close</button>
+    </form>
+    <p id="bsr-product"></p>
+    <table>
+        <thead><tr><th>Checked (local time)</th><th>BSR</th></tr></thead>
+        <tbody id="bsr-records"></tbody>
+    </table>
+</dialog>
 <dialog id="image-preview" aria-labelledby="preview-title">
     <form method="dialog">
         <button type="button" id="back-preview" aria-keyshortcuts="ArrowLeft">← Back</button>
@@ -208,6 +219,7 @@
     <h2 id="preview-title" aria-live="polite"></h2>
     <div class="preview-details" aria-live="polite">
         <span>BSR <strong id="preview-bsr"></strong></span>
+        <span id="preview-bsr-actions" class="bsr-actions"></span>
         <span>Date added <strong id="preview-date"></strong></span>
     </div>
     <a id="preview-product" target="_blank" rel="noopener noreferrer">

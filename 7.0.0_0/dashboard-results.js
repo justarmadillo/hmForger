@@ -24,6 +24,68 @@
     let favorites = new Set();
     let previewAsin;
     let pendingUndo;
+    let histories;
+    let historyAsin;
+    const historyDialog = $("bsr-history");
+    const updating = new Set();
+
+    function rankOf(product) {
+        return histories?.[product.asin]?.at(-1)?.rank ?? product.details?.rank;
+    }
+
+    function renderHistory(product) {
+        $("bsr-product").textContent = product.title + " · " + product.asin;
+        const entries = histories?.[product.asin] || [{ rank: rankOf(product) }];
+        $("bsr-records").replaceChildren(...entries.slice().reverse().map(entry => {
+            const row = document.createElement("tr");
+            row.append(text("td", entry.checkedAt ? new Date(entry.checkedAt).toLocaleString() : "Original rank"),
+                text("td", number.format(entry.rank)));
+            return row;
+        }));
+    }
+
+    function setChecking(button, checking) {
+        button.disabled = checking;
+        button.textContent = checking ? "Checking…" : "Update BSR";
+    }
+
+    function syncChecking(key) {
+        for (const button of document.querySelectorAll(".bsr-actions button[data-key]")) {
+            if (button.dataset.key === key) setChecking(button, updating.has(key));
+        }
+    }
+
+    function bsrActions(container, product) {
+        const id = active.id;
+        const key = id + ":" + product.asin;
+        const update = document.createElement("button");
+        update.type = "button";
+        update.dataset.key = key;
+        setChecking(update, updating.has(key));
+        update.onclick = async () => {
+            if (updating.has(key)) return;
+            updating.add(key);
+            syncChecking(key);
+            try {
+                await globalThis.productorDashboardResults.onUpdateBsr(id, product);
+            } catch (error) {
+                window.alert("Could not update BSR for " + product.asin + ". " + error.message);
+            } finally {
+                updating.delete(key);
+                syncChecking(key);
+            }
+        };
+        const count = histories?.[product.asin]?.length;
+        const history = text("button", count ? "History (" + count + ")" : "History");
+        history.type = "button";
+        history.disabled = !(rankOf(product) > 0);
+        history.onclick = () => {
+            historyAsin = product.asin;
+            renderHistory(product);
+            historyDialog.showModal();
+        };
+        container.replaceChildren(update, history);
+    }
 
     async function changeReview(asin, button, list, selected) {
         if (!active || !asin || button.disabled) return;
@@ -54,6 +116,7 @@
     $("back-preview").onclick = () => movePreview(-1);
     $("next-preview").onclick = () => movePreview(1);
     document.addEventListener("keydown", event => {
+        if (historyDialog.open) return;
         if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "z") {
             if (!removed.size || event.target.isContentEditable ||
                 event.target.closest?.("input, textarea, select") || (!preview.open && document.querySelector("dialog[open]"))) return;
@@ -91,7 +154,7 @@
                 const { min, max } = active.price;
                 if ((min != null && product.priceCents < min) || (max != null && product.priceCents > max)) return false;
             }
-            if (ranked && !(product.details?.rank > 0)) return false;
+            if (ranked && !(rankOf(product) > 0)) return false;
             if (hideSponsored && product.isAdvertising === true) return false;
             if (matched && !product.keywords.includes(matched)) return false;
             if (Number.isFinite(minimum) && (product.purchases?.count == null || product.purchases.count < minimum)) return false;
@@ -102,7 +165,7 @@
             return !isExcluded(product, excludes);
         });
         const sortValue = {
-            rank: product => product.details?.rank || null,
+            rank: product => rankOf(product) || null,
             rocket: product => product.details?.publishedDateInt || null,
             date: product => product.details?.publishedDateInt || null,
             bought: product => product.purchases?.count ?? null,
@@ -122,7 +185,9 @@
         const { details, url, asin } = filtered[index];
         $("preview-product").href = url || "https://www.amazon.com/dp/" + encodeURIComponent(asin);
         const missing = details ? "—" : "Pending";
-        $("preview-bsr").textContent = details?.rank > 0 ? number.format(details.rank) : missing;
+        const rank = rankOf(filtered[index]);
+        $("preview-bsr").textContent = rank > 0 ? number.format(rank) : missing;
+        bsrActions($("preview-bsr-actions"), filtered[index]);
         $("preview-date").textContent = details?.publishedDate || missing;
         $("back-preview").disabled = index === 0;
         $("next-preview").disabled = index === filtered.length - 1;
@@ -213,9 +278,13 @@
         const rows = document.createDocumentFragment();
         for (const product of filtered.slice(page * pageSize, (page + 1) * pageSize)) {
             const row = document.createElement("tr");
-            const rank = product.details?.rank;
+            const rank = rankOf(product);
             const price = Number.isSafeInteger(product.priceCents) ? currency.format(product.priceCents / 100) : "—";
             const bsr = detailCell(rank > 0 ? number.format(rank) : "", product.details);
+            const controls = document.createElement("div");
+            controls.className = "bsr-actions";
+            bsrActions(controls, product);
+            bsr.append(controls);
             const date = detailCell(product.details?.publishedDate, product.details);
             const purchases = text("td", product.purchases?.display || "—");
             if (product.purchases?.label) purchases.title = product.purchases.label;
@@ -294,6 +363,11 @@
     }
 
     function render(run, skippedAsins, savedFilters, review) {
+        histories = review?.bsrHistory;
+        if (historyDialog.open) {
+            if (active?.id === run?.id && run?.products[historyAsin]) renderHistory(run.products[historyAsin]);
+            else historyDialog.close();
+        }
         removed = review?.removed ?? new Set();
         favorites = review?.favorites ?? new Set();
         skipped = skippedAsins;
@@ -324,7 +398,7 @@
         const lines = [["Title", "Brand", "ASIN", "Amazon URL", "Price (USD)", "BSR", "Date added", "Bought in past month", "Matched keywords"]];
         for (const product of filtered) {
             const price = Number.isSafeInteger(product.priceCents) ? (product.priceCents / 100).toFixed(2) : "";
-            lines.push([product.title, product.brand, product.asin, product.url, price, product.details?.rank || "",
+            lines.push([product.title, product.brand, product.asin, product.url, price, rankOf(product) || "",
                 product.details?.publishedDate, product.purchases?.display, product.keywords.join(", ")]);
         }
         const csv = lines.map(row => row.map(csvCell).join(",")).join("\r\n");
