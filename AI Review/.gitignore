@@ -1,0 +1,6 @@
+Incoming/*
+!Incoming/.gitkeep
+Results/*
+!Results/.gitkeep
+Work/
+__pycache__/

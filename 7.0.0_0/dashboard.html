@@ -9,25 +9,34 @@
     <script src="research-fetch.js" defer></script>
     <script src="research-page.js" defer></script>
     <script src="research-keyword-skips.js" defer></script>
+    <script src="dashboard-codex.js" defer></script>
     <script src="dashboard-results.js" defer></script>
     <script src="dashboard.js" defer></script>
 </head>
 <body>
 <header class="topbar">
-    <div class="topbar-inner"><img src="assets/icons/icon48.png" alt="" width="30" height="30"><span>Forger</span></div>
+    <div class="topbar-inner">
+        <img src="assets/icons/icon48.png" alt="" width="30" height="30"><span>Forger</span>
+        <nav aria-label="Research">
+            <a href="#current" id="current-link">Current research</a>
+            <a href="#saved-runs">Saved research <span id="run-count"></span></a>
+            <a href="#settings">Settings</a>
+            <a href="#new" class="new-link"><span aria-hidden="true">＋</span> New research</a>
+        </nav>
+    </div>
 </header>
 <main>
     <div class="page-heading">
-        <h1>Research dashboard</h1>
+        <h1 id="view-title" tabindex="-1">Research dashboard</h1>
         <span class="marketplace"><span class="marketplace-label">Marketplace</span> Amazon.com</span>
     </div>
     <p id="message" role="status" hidden></p>
-    <div class="layout">
-        <aside>
+    <div id="workspace" hidden>
+        <div data-view="new" hidden>
             <section>
-                <h2>New keyword run</h2>
                 <form id="start">
                     <div class="keyword-controls">
+                        <h2>Keywords and pages</h2>
                         <label>Saved keyword lists <select id="keyword-list"></select></label>
                         <label>Keywords <textarea id="keywords" rows="5" required placeholder="One keyword per line"></textarea></label>
                         <details class="keyword-manager">
@@ -38,10 +47,10 @@
                                 <button id="delete-keyword-list" type="button" class="quiet-button">Delete list</button>
                             </div>
                         </details>
-                    </div>
                     <div class="range">
                         <label>From page <input id="from" type="number" min="1" value="1" required></label>
                         <label>To page <input id="to" type="number" min="1" value="3" required></label>
+                    </div>
                     </div>
                     <fieldset>
                         <legend>Search filters</legend>
@@ -60,18 +69,22 @@
                             </div>
                         </div>
                     </fieldset>
+                    <div class="start-actions">
                     <label class="choice"><input type="checkbox" id="skip-sponsored-listings" checked> Skip sponsored listings</label>
                     <label class="choice"><input type="checkbox" id="spacing" checked> Use random page cooldowns</label>
+                    <p id="scan-notice" hidden>Pause the current research before starting another search.</p>
                     <button id="start-run" class="primary-button">Review search URLs</button>
+                    </div>
                 </form>
             </section>
-            <section id="skip-keywords"></section>
+        </div>
+        <div data-view="saved-runs" hidden>
             <section>
-                <h2 id="saved-runs-title" tabindex="-1">Saved runs</h2>
+                <h2 id="saved-runs-title" tabindex="-1">Search history</h2>
                 <div id="saved"></div>
             </section>
-        </aside>
-        <div>
+        </div>
+        <div data-view="current" hidden>
             <section id="active" hidden>
                 <div class="section-heading">
                     <h2 id="heading">Run progress</h2>
@@ -107,11 +120,27 @@
                 <div class="results-heading">
                     <h2 id="results-heading">Combined results <span id="count" role="status"></span></h2>
                     <div class="results-actions" id="results-actions" hidden>
+                        <button type="button" id="resume-images" hidden>View images</button>
                         <button type="button" id="undo-remove" hidden>Undo last removal</button>
                         <button type="button" id="export-results">Export CSV</button>
                     </div>
                 </div>
                 <form id="result-filters" hidden>
+                    <div class="actions codex-review">
+                        <button type="button" id="codex-export">Export for Codex</button>
+                        <button type="button" id="codex-cancel" hidden>Cancel export</button>
+                        <button type="button" id="codex-import">Import AI Results</button>
+                        <input type="file" id="codex-file" accept=".json" hidden>
+                        <label>AI review
+                            <select id="codex-filter">
+                                <option value="">All listings</option>
+                                <option value="long">Long Tail</option>
+                                <option value="manual">Manual Review</option>
+                                <option value="excluded">Excluded</option>
+                            </select>
+                        </label>
+                        <span class="muted" id="codex-status" role="status">Save the ZIP in AI Review\Incoming.</span>
+                    </div>
                     <div class="result-filter-grid">
                         <label>Find title, brand or ASIN <input id="find-product" type="search" placeholder="Search these results"></label>
                         <label>Matched keyword <select id="result-keyword"><option value="">All keywords</option></select></label>
@@ -139,6 +168,15 @@
                         <span id="result-filter-status" role="status"></span>
                     </div>
                 </form>
+                <details id="word-counter" open hidden>
+                    <summary>Repeated words <span id="word-count" class="muted"></span></summary>
+                    <div class="word-tools">
+                        <p class="muted">Counts show how many filtered listings contain each word in the title or brand. Click a word to exclude it.</p>
+                        <input id="word-search" type="search" placeholder="Find a repeated word" aria-label="Search repeated words">
+                    </div>
+                    <div id="excluded-list" class="word-list"></div>
+                    <div id="word-list" class="word-list"></div>
+                </details>
                 <p id="empty">Start a run or select a saved run to see products.</p>
                 <div class="table-wrap" id="results" hidden>
                     <table>
@@ -152,8 +190,11 @@
                     <button type="button" id="result-next">Next</button>
                 </div>
             </section>
+        </div>
+        <div data-view="settings" hidden>
+            <section id="skip-keywords"></section>
             <section>
-                <h2>Settings</h2>
+                <h2>Search filters</h2>
                 <details id="filter-settings">
                     <summary>Manage search filters</summary>
                     <div id="filter-list"></div>
@@ -163,6 +204,10 @@
                         <div class="actions"><button id="save-filter">Add filter</button><button type="button" id="cancel-edit" hidden>Cancel edit</button></div>
                     </form>
                 </details>
+            </section>
+            <section>
+                <h2>Local data</h2>
+                <button id="open-database" type="button">Open local database folder</button>
             </section>
         </div>
     </div>
@@ -202,6 +247,14 @@
         <button>Close</button>
     </form>
     <p id="bsr-product"></p>
+    <figure id="bsr-trend">
+        <figcaption>
+            <strong id="bsr-latest"></strong>
+            <span id="bsr-change"></span>
+        </figcaption>
+        <svg id="bsr-chart" viewBox="0 0 540 174" role="img" aria-describedby="bsr-chart-note"></svg>
+        <p id="bsr-chart-note"></p>
+    </figure>
     <table>
         <thead><tr><th>Checked (local time)</th><th>BSR</th></tr></thead>
         <tbody id="bsr-records"></tbody>
@@ -216,6 +269,13 @@
         <button type="button" id="undo-preview" aria-keyshortcuts="Control+Z Meta+Z" title="Undo last removal" disabled>Undo</button>
         <button aria-label="Close preview">Close</button>
     </form>
+    <div class="preview-progress">
+        <div class="meter-heading">
+            <span id="preview-position" aria-live="polite"></span>
+            <span id="preview-save" class="muted"></span>
+        </div>
+        <progress id="preview-meter" aria-label="Position in filtered results"></progress>
+    </div>
     <h2 id="preview-title" aria-live="polite"></h2>
     <div class="preview-details" aria-live="polite">
         <span>BSR <strong id="preview-bsr"></strong></span>
@@ -227,7 +287,7 @@
         <span>Open product on Amazon ↗</span>
     </a>
     <p id="preview-error" role="status" hidden>Image unavailable.</p>
-    <small>← → Browse · F Favorite · R or Delete Remove · Ctrl+Z Undo · Esc Close</small>
+    <small>← → Browse · F Favorite · R or Delete Remove · Ctrl+Z Undo</small>
 </dialog>
 </body>
 </html>

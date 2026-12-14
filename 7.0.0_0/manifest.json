@@ -59,6 +59,7 @@
    "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuP4fAWRPKBUOhIOUI6az7zfnycO7yWWCS2E7obw2X0TQO92MQYbELbAI6FldqfWN6XWq8WGhNC3TCXu8M4UTSsbQS0yU8W1c5yLqSQjLVVvu53l+KfzjipbbS36eh3SZyw5aPvDP2p+/mXYPh/50z90cYWpu5K1cgnuNYNSke8kyi4hfYTJiQO7tfcmcbsZzQTADI/tA34hcTyA6RHf6XqbYp9sVN4kyCfzTLr/5YE22473iwrZULYWpfN5bXWrwvHeM56VNz4sGdoz3O9VqToIKdWYUb+xiqRpBKpkOfLbyRxqY2VrlVk7h4GKPedXZv3SJtCheiakrYncAWH/svQIDAQAB",
    "manifest_version": 3,
    "name": "Forger",
+   "optional_permissions": [ "nativeMessaging" ],
    "permissions": [ "downloads", "contextMenus", "notifications", "alarms", "storage", "unlimitedStorage", "offscreen", "sidePanel" ],
    "short_name": "Forger",
    "side_panel": {

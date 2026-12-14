@@ -11,11 +11,27 @@
     ].map($);
     const preview = $("image-preview");
     const previewImage = $("preview-image");
+    const resumeImages = $("resume-images");
+    const previewSave = $("preview-save");
     const sort = $("result-sort");
     const keyword = $("result-keyword");
-    const { exclusionTerms, isExcluded } = globalThis.productorKeywordSkips;
+    const { exclusionTerms, isExcluded, repeatedWords } = globalThis.productorKeywordSkips;
+    const exclusions = $("exclude-words");
+    const wordCounter = $("word-counter");
+    const wordSearch = $("word-search");
+    const wordList = $("word-list");
+    const wordPageSize = 24;
+    let wordLimit = wordPageSize;
+    let wordCounts = [];
 
     let active;
+    let decisions;
+    let exporting;
+    const reviewFilter = $("codex-filter");
+    const reviewStatus = $("codex-status");
+    const exportButton = $("codex-export");
+    const cancelButton = $("codex-cancel");
+    const reviewFile = $("codex-file");
     let skipped = new Set();
     let page = 0;
     let filtered = [];
@@ -23,6 +39,8 @@
     let removed = new Set();
     let favorites = new Set();
     let previewAsin;
+    let positions;
+    let pendingPosition;
     let pendingUndo;
     let histories;
     let historyAsin;
@@ -33,12 +51,67 @@
         return histories?.[product.asin]?.at(-1)?.rank ?? product.details?.rank;
     }
 
+    function checkTime(entry) {
+        return entry.checkedAt ? new Date(entry.checkedAt).toLocaleString() : "Original rank";
+    }
+
+    function renderRankChart(entries) {
+        const chart = $("bsr-chart");
+        const change = $("bsr-change");
+        const latest = entries.at(-1).rank;
+        const gain = entries[0].rank - latest;
+        const single = entries.length === 1;
+        $("bsr-latest").textContent = "Latest BSR #" + number.format(latest);
+        change.dataset.direction = gain > 0 ? "up" : gain < 0 ? "down" : "";
+        change.textContent = single ? "" : gain === 0 ? "Same as first rank" :
+            (gain > 0 ? "Improved by " : "Dropped by ") + number.format(Math.abs(gain)) + " since first check";
+        $("bsr-chart-note").textContent = single ? "Update BSR again to see the trend." :
+            "Each point is one check. Lower ranks are better and appear higher.";
+        chart.setAttribute("aria-label", "BSR over " + number.format(entries.length) +
+            (single ? " check. " : " checks. ") + $("bsr-latest").textContent + ". " + change.textContent);
+        chart.replaceChildren();
+        function draw(tag, attrs, label) {
+            const node = document.createElementNS(chart.namespaceURI, tag);
+            for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+            if (label != null) node.textContent = label;
+            chart.append(node);
+            return node;
+        }
+
+        // Space checks evenly because the original saved rank may have no timestamp.
+        const ranks = entries.map(entry => Number(entry.rank));
+        const best = ranks.reduce((a, b) => Math.min(a, b));
+        const worst = ranks.reduce((a, b) => Math.max(a, b));
+        const left = Math.max(64, number.format(worst).length * 8 + 12);
+        const right = 529;
+        const y = rank => best === worst ? 76 : 16 + 120 * (rank - best) / (worst - best);
+        for (const rank of new Set([best, Math.round((best + worst) / 2), worst])) {
+            draw("line", { x1: left, x2: right, y1: y(rank), y2: y(rank) });
+            draw("text", { x: left - 9, y: y(rank) + 4, "text-anchor": "end" }, number.format(rank));
+        }
+        const points = ranks.map((rank, i) => [
+            single ? (left + right) / 2 : left + (right - left) * i / (ranks.length - 1), y(rank),
+        ]);
+        if (!single) {
+            draw("polyline", { points: points.join(" ") });
+            draw("text", { x: left, y: 165 }, entries[0].checkedAt ? "First check" : "Original");
+            draw("text", { x: right, y: 165, "text-anchor": "end" }, "Latest");
+        }
+        points.forEach(([cx, cy], i) => {
+            const dot = draw("circle", { cx, cy, r: i === points.length - 1 ? 5 : points.length > 50 ? 2 : 4 });
+            const title = document.createElementNS(chart.namespaceURI, "title");
+            title.textContent = checkTime(entries[i]) + " · #" + number.format(ranks[i]);
+            dot.append(title);
+        });
+    }
+
     function renderHistory(product) {
         $("bsr-product").textContent = product.title + " · " + product.asin;
         const entries = histories?.[product.asin] || [{ rank: rankOf(product) }];
+        renderRankChart(entries);
         $("bsr-records").replaceChildren(...entries.slice().reverse().map(entry => {
             const row = document.createElement("tr");
-            row.append(text("td", entry.checkedAt ? new Date(entry.checkedAt).toLocaleString() : "Original rank"),
+            row.append(text("td", checkTime(entry)),
                 text("td", number.format(entry.rank)));
             return row;
         }));
@@ -139,9 +212,78 @@
         return element;
     }
 
+    function changeExclusions(value) {
+        exclusions.value = value;
+        exclusions.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    function showWords() {
+        const query = wordSearch.value.normalize("NFKC").toLowerCase().trim();
+        const matches = query ? wordCounts.filter(([word]) => word.includes(query)) : wordCounts;
+        const items = document.createDocumentFragment();
+        for (const [word, count] of matches.slice(0, wordLimit)) {
+            const button = text("button", word);
+            button.type = "button";
+            button.className = "exclude-word";
+            button.title = "Hide " + number.format(count) + " listings containing “" + word + "”";
+            button.setAttribute("aria-label", button.title);
+            button.append(text("span", number.format(count)));
+            button.onclick = () => {
+                const previous = exclusions.value.replace(/[,\s]+$/, "");
+                changeExclusions(previous ? previous + ", " + word : word);
+            };
+            items.append(button);
+        }
+        if (!matches.length) {
+            const empty = text("span", query ? "No matching repeated words." : "No words repeat across these listings.");
+            empty.className = "muted";
+            items.append(empty);
+        } else if (matches.length > wordLimit) {
+            const more = text("button", "Show more (" + number.format(matches.length - wordLimit) + " remaining)");
+            more.type = "button";
+            more.onclick = () => {
+                wordLimit += wordPageSize;
+                showWords();
+            };
+            items.append(more);
+        }
+        wordList.replaceChildren(items);
+    }
+
+    function updateWordCounter() {
+        wordCounter.hidden = form.hidden;
+        if (wordCounter.hidden || !wordCounter.open) return;
+        wordCounts = repeatedWords(filtered);
+        $("word-count").textContent = number.format(wordCounts.length) + " across " +
+            number.format(filtered.length) + (filtered.length === 1 ? " listing" : " listings");
+        const excluded = $("excluded-list");
+        excluded.replaceChildren();
+        const terms = exclusions.value.split(",");
+        terms.forEach((term, index) => {
+            if (!term.trim()) return;
+            if (!excluded.childElementCount) excluded.append(text("small", "Excluded · click to restore"));
+            const restore = text("button", term.trim() + " ↶");
+            restore.type = "button";
+            restore.setAttribute("aria-label", "Restore " + term.trim());
+            restore.onclick = () => changeExclusions(terms.filter((_, i) => i !== index).join(",").trimStart());
+            excluded.append(restore);
+        });
+        showWords();
+    }
+
+    wordSearch.oninput = () => {
+        wordLimit = wordPageSize;
+        wordList.scrollTop = 0;
+        showWords();
+    };
+    wordCounter.ontoggle = () => {
+        $("word-count").hidden = !wordCounter.open;
+        if (wordCounter.open) updateWordCounter();
+    };
+
     function sortedRows(rows) {
         const query = $("find-product").value.normalize("NFKC").trim().toLowerCase();
-        const excludes = exclusionTerms($("exclude-words").value);
+        const excludes = exclusionTerms(exclusions.value);
         const cutoff = Date.parse($("result-date").value + "T00:00:00") || 0;
         const minimum = $("min-bought").valueAsNumber;
         const ranked = $("hide-unranked").checked || sort.value === "rocket";
@@ -181,8 +323,65 @@
         return matches;
     }
 
+    function positionLabel(index) {
+        return number.format(index + 1) + " of " + number.format(filtered.length);
+    }
+
+    function resumeIndex() {
+        const values = JSON.stringify(readFilters());
+        const saved = pendingPosition?.key === values ? pendingPosition : positions?.[values];
+        if (!saved) return -1;
+        if (filtered[saved.index]?.asin === saved.asin) return saved.index;
+        // Ranks can reorder the list. Only use the old slot if the shirt disappeared.
+        const current = filtered.findIndex(product => product.asin === saved.asin);
+        return current >= 0 ? current : Math.min(saved.index, filtered.length - 1);
+    }
+
+    function updateResume() {
+        resumeImages.hidden = !filtered.length;
+        const index = resumeIndex();
+        resumeImages.textContent = index < 0 ? "View images" : "Resume images · " + positionLabel(index);
+    }
+
+    function setPositions(id, saved) {
+        if (active?.id !== id) return;
+        positions = saved;
+        updateResume();
+    }
+
+    resumeImages.onclick = () => showPreview(Math.max(0, resumeIndex()));
+
+    async function savePosition(index) {
+        const values = readFilters();
+        const position = { asin: previewAsin, index };
+        const request = { ...position, key: JSON.stringify(values) };
+        pendingPosition = request;
+        updateResume();
+        previewSave.removeAttribute("data-error");
+        previewSave.textContent = "Saving…";
+        status.textContent = "";
+        try {
+            await globalThis.productorDashboardResults.onSavePosition(active.id, values, position);
+            if (pendingPosition === request) previewSave.textContent = "Progress saved";
+        } catch (error) {
+            if (pendingPosition !== request) return;
+            previewSave.setAttribute("data-error", "");
+            previewSave.textContent = "Progress not saved";
+            status.textContent = "Could not save image progress. " + error.message;
+        } finally {
+            if (pendingPosition === request) {
+                pendingPosition = undefined;
+                updateResume();
+            }
+        }
+    }
+
     function updatePreview(index) {
         const { details, url, asin } = filtered[index];
+        const meter = $("preview-meter");
+        meter.max = filtered.length;
+        meter.value = index + 1;
+        $("preview-position").textContent = positionLabel(index) + " · " + Math.floor(100 * (index + 1) / filtered.length) + "%";
         $("preview-product").href = url || "https://www.amazon.com/dp/" + encodeURIComponent(asin);
         const missing = details ? "—" : "Pending";
         const rank = rankOf(filtered[index]);
@@ -214,6 +413,7 @@
         if (source) previewImage.src = source;
         else previewImage.removeAttribute("src");
         if (!preview.open) preview.showModal();
+        savePosition(index);
     }
 
     previewImage.addEventListener("error", () => {
@@ -224,9 +424,7 @@
             $("preview-error").hidden = false;
         }
     });
-    preview.addEventListener("click", event => {
-        if (!event.target.closest("button, a")) preview.close();
-    });
+    preview.addEventListener("cancel", event => event.preventDefault());
     preview.addEventListener("close", () => previewImage.removeAttribute("src"));
 
     function missingThumbnail() {
@@ -325,11 +523,25 @@
         const previewIndex = preview.open ? filtered.findIndex(product => product.asin === previewAsin) : -1;
         const rows = active ? Object.values(active.products).filter(product =>
             !skipped.has(product.asin) && !removed.has(product.asin)) : [];
-        filtered = sortedRows(rows);
+        const matches = sortedRows(rows);
+        const counts = { long: 0, manual: 0, excluded: 0 };
+        for (const product of matches) {
+            const decision = decisions?.[product.asin];
+            if (decision) counts[decision]++;
+        }
+        for (const option of reviewFilter.options) {
+            if (!option.value) continue;
+            option.dataset.name ??= option.textContent;
+            option.textContent = option.dataset.name + " (" + number.format(counts[option.value]) + ")";
+        }
+        filtered = reviewFilter.value ? matches.filter(p => decisions?.[p.asin] === reviewFilter.value) : matches;
+        exportButton.disabled = !!exporting || !filtered.length;
+        updateResume();
         const count = number.format(rows.length);
         $("count").textContent = !active ? "" : filtered.length === rows.length ? count :
             number.format(filtered.length) + " of " + count;
         form.hidden = !rows.length;
+        updateWordCounter();
         $("results-actions").hidden = !rows.length && !removed.size;
         $("undo-remove").hidden = !removed.size;
         $("undo-preview").disabled = !removed.size;
@@ -351,19 +563,22 @@
         if (preview.open && restoredIndex >= 0) showPreview(restoredIndex);
         else if (previewIndex >= 0) {
             const current = filtered.findIndex(product => product.asin === previewAsin);
-            if (current < 0) showPreview(previewIndex);
+            if (current < 0) showPreview(Math.min(previewIndex, filtered.length - 1));
             else updatePreview(current);
         }
     }
 
     function readFilters() {
-        return Object.fromEntries(filterFields.map(field => [
+        const fields = reviewFilter.value ? [...filterFields, reviewFilter] : filterFields;
+        return Object.fromEntries(fields.map(field => [
             field.id, field.type === "checkbox" ? field.checked : field.value,
         ]));
     }
 
     function render(run, skippedAsins, savedFilters, review) {
+        positions = savedFilters?.positions;
         histories = review?.bsrHistory;
+        decisions = review?.codex;
         if (historyDialog.open) {
             if (active?.id === run?.id && run?.products[historyAsin]) renderHistory(run.products[historyAsin]);
             else historyDialog.close();
@@ -373,12 +588,14 @@
         skipped = skippedAsins;
         if (active?.id !== run?.id) {
             pendingUndo = undefined;
+            pendingPosition = undefined;
             if (preview.open) preview.close();
             page = 0;
             keyword.replaceChildren(new Option("All keywords", ""));
             for (const term of run?.keywords || []) keyword.add(new Option(term, term));
             form.reset();
-            for (const field of filterFields) {
+            if (!exporting) reviewStatus.textContent = "Save the ZIP in AI Review\\Incoming.";
+            for (const field of [...filterFields, reviewFilter]) {
                 const value = savedFilters?.[field.id];
                 if (field.type === "checkbox") field.checked = value === true;
                 else if (typeof value === "string") field.value = value;
@@ -393,6 +610,49 @@
         const safe = typeof value === "string" && /^(?:[\t\r\n]|\s*[=+\-@])/.test(str) ? "'" + str : str;
         return '"' + safe.replaceAll('"', '""') + '"';
     }
+
+    cancelButton.onclick = () => exporting?.abort();
+    exportButton.onclick = async () => {
+        if (exporting || !filtered.length) return;
+        exporting = new AbortController();
+        exportButton.disabled = true;
+        cancelButton.hidden = false;
+        const total = filtered.length;
+        let failures = 0;
+        const progress = (done, failed) => {
+            failures = failed;
+            reviewStatus.textContent = "Downloading " + done + " / " + total + " · " + failed + " missing";
+        };
+        progress(0, 0);
+        try {
+            const message = await globalThis.forgerCodex.exportZip(active.id, filtered, rankOf, exporting.signal, progress);
+            reviewStatus.textContent = message + " " + (total - failures) + " images · " + failures + " missing";
+        } catch (error) {
+            reviewStatus.textContent = error.name === "AbortError" ? "Export cancelled." : "Export failed. " + error.message;
+        } finally {
+            exporting = undefined;
+            cancelButton.hidden = true;
+            exportButton.disabled = !filtered.length;
+        }
+    };
+    $("codex-import").onclick = () => reviewFile.click();
+    reviewFile.onchange = async () => {
+        const file = reviewFile.files[0];
+        if (!file) return;
+        reviewFile.value = "";
+        const run = active;
+        try {
+            const incoming = globalThis.forgerCodex.validate(JSON.parse(await file.text()), run);
+            await globalThis.productorDashboardResults.onCodex(run.id, incoming);
+            if (active?.id !== run.id) return;
+            decisions = { ...decisions, ...incoming };
+            reviewFilter.value = "long";
+            resetPage();
+            reviewStatus.textContent = "Imported " + Object.keys(incoming).length + " decisions. Current filters still apply.";
+        } catch (error) {
+            reviewStatus.textContent = "Import failed. " + error.message;
+        }
+    };
 
     $("export-results").onclick = () => {
         const lines = [["Title", "Brand", "ASIN", "Amazon URL", "Price (USD)", "BSR", "Date added", "Bought in past month", "Matched keywords"]];
@@ -415,9 +675,14 @@
         refresh();
     }
     form.addEventListener("input", resetPage);
-    form.addEventListener("reset", () => queueMicrotask(resetPage));
+    form.addEventListener("reset", () => {
+        wordSearch.value = "";
+        wordLimit = wordPageSize;
+        wordList.scrollTop = 0;
+        queueMicrotask(resetPage);
+    });
     $("result-prev").onclick = () => { page--; showPage(); };
     $("result-next").onclick = () => { page++; showPage(); };
 
-    globalThis.productorDashboardResults = { render, readFilters };
+    globalThis.productorDashboardResults = { render, readFilters, setPositions };
 })();

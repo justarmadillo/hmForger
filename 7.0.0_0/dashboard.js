@@ -4,6 +4,7 @@
     const skippedReview = keywordSkips.createReview();
     const storage = chrome.storage.local;
     const prefix = "forger.dashboard.run.";
+    const lastRunKey = "forger.dashboard.last-run";
     const namePrefix = "forger.dashboard.run-name.";
     const resultFilterPrefix = "forger.dashboard.result-filters.";
     const reviewPrefix = "forger.dashboard.review.";
@@ -39,6 +40,7 @@
     const saved = new Map();
     const runNames = new Map();
     const resultFilters = new Map();
+    const queuedPositions = new Map();
     const reviews = new Map();
     const resultsView = globalThis.productorDashboardResults;
 
@@ -288,6 +290,36 @@
         return run.keywords[0] + (run.keywords.length > 1 ? " +" + (run.keywords.length - 1) : "");
     }
 
+    const views = new Map([["new", "New research"], ["saved-runs", "Saved research"],
+        ["current", "Current research"], ["settings", "Settings"]]);
+    let currentView;
+
+    function showView() {
+        const requested = location.hash.slice(1);
+        const fallback = active ? "current" : "new";
+        const view = views.has(requested) && (requested !== "current" || active) ? requested : fallback;
+        $("current-link").hidden = !active;
+        $("run-count").textContent = saved.size;
+        $("scan-notice").hidden = !running();
+        $("start-run").disabled = running();
+        const title = view === "current" ? runNames.get(active.id) || defaultRunName(active) : views.get(view);
+        updateText("view-title", title);
+        document.title = title + " · Forger";
+        if (view === currentView) return;
+        if (requested !== view) history.replaceState(null, "", "#" + view);
+        for (const panel of document.querySelectorAll("[data-view]")) panel.hidden = panel.dataset.view !== view;
+        for (const link of document.querySelectorAll(".topbar nav a")) {
+            if (link.hash === "#" + view) link.setAttribute("aria-current", "page");
+            else link.removeAttribute("aria-current");
+        }
+        $("workspace").hidden = false;
+        if (currentView) {
+            $("view-title").focus({ preventScroll: true });
+            window.scrollTo(0, 0);
+        }
+        currentView = view;
+    }
+
     function showSaved() {
         $("saved").replaceChildren();
         const runs = [...saved.values()].sort((a, b) => b.started - a.started);
@@ -297,13 +329,18 @@
             row.className = "entry";
             const caption = runNames.get(run.id) || defaultRunName(run);
             const date = new Date(run.started).toLocaleDateString();
-            const button = element("button", "Open");
+            const current = active?.id === run.id;
+            row.classList.toggle("current-run", current);
+            const button = element("button", current ? "Return to search" : "Open");
             button.type = "button";
-            button.disabled = running() || active?.id === run.id;
+            button.disabled = running() && !current;
             button.onclick = handle(async () => {
+                location.hash = "current";
+                if (current) return;
                 active = run;
                 render();
-                if (canAutomaticallyCheckDetails(run)) {
+                await storage.set({ [lastRunKey]: run.id });
+                if (active?.id === run.id && canAutomaticallyCheckDetails(run)) {
                     await scan(run, { mode: "details", automatic: true });
                 }
             });
@@ -332,8 +369,12 @@
             const actions = element("div");
             actions.className = "actions";
             actions.append(button, rename, remove);
-            row.append(element("span", caption + " · " + date +
-                " · " + (run.done ? Object.values(run.products).some(listingReadyToCheck) ? "Details pending" : "Finished" : "Unfinished")), actions);
+            const info = element("span");
+            const state = current && running() ? "Running" : run.done ?
+                Object.values(run.products).some(listingReadyToCheck) ? "Details pending" : "Finished" : "Unfinished";
+            info.append(element("strong", caption), element("small", date + " · " +
+                Object.keys(run.products).length.toLocaleString() + " listings · " + state));
+            row.append(info, actions);
             $("saved").append(row);
         }
     }
@@ -400,7 +441,6 @@
         const inspect = $("inspect-listing");
         inspect.hidden = running() || !retry?.error;
         if (!inspect.hidden) inspect.href = new URL("/dp/" + retry.asin + "/", "https://" + run.market).href;
-        $("start-run").disabled = running();
         $("load-details").hidden = running() || !run.done || detailsDone === detailsTotal;
     }
 
@@ -419,12 +459,12 @@
     }
 
     function render() {
+        showView();
         $("active").hidden = !active;
         const skipped = [];
         if (active) {
             const run = active;
-            const name = runNames.get(run.id);
-            updateText("heading", name ? "Run progress · " + name : "Run progress");
+            updateText("heading", "Run progress");
             const products = Object.values(run.products);
             detailsTotal = products.length;
             detailsDone = 0;
@@ -453,8 +493,10 @@
         showSaved();
     }
 
-    async function save(run) {
-        await storage.set({ [prefix + run.id]: run });
+    async function save(run, remember = false) {
+        const changes = { [prefix + run.id]: run };
+        if (remember) changes[lastRunKey] = run.id;
+        await storage.set(changes);
         saved.set(run.id, run);
     }
 
@@ -860,10 +902,11 @@
         controller = new AbortController();
         const signal = controller.signal;
         job = mode;
+        if (fresh) location.hash = "current";
         if (mode === "details") delete active.detailsPaused;
         render();
         try {
-            await save(active);
+            await save(active, !automatic);
             if (mode === "search") await collect(active, signal);
             if (mode === "details" || (active.done && Object.values(active.products).some(listingNeedsDetails))) {
                 job = "details";
@@ -887,6 +930,7 @@
     function loadReview(id, value) {
         if (!value) return reviews.delete(id);
         reviews.set(id, {
+            codex: value.codex,
             removed: new Set(value.removed), favorites: new Set(value.favorites), bsrHistory: value.bsrHistory,
         });
     }
@@ -927,12 +971,60 @@
         });
     }
 
+    async function saveResultFilters(id, values, position) {
+        const key = resultFilterPrefix + id;
+        const signature = JSON.stringify(values);
+        const slot = id + signature;
+        if (position) queuedPositions.set(slot, position);
+        // Serialize navigation, manual saves and run deletion across dashboard tabs.
+        await navigator.locks.request(key, async () => {
+            // Holding an arrow key can queue several moves before storage is ready.
+            if (position) {
+                if (queuedPositions.get(slot) !== position) return;
+                queuedPositions.delete(slot);
+            }
+            const stored = (await storage.get(key))[key];
+            // Deletion removes both keys under this lock. Avoid measuring a large run on every image.
+            if (!stored && !await storage.getBytesInUse(prefix + id)) throw new Error("This saved run is unavailable.");
+            const positions = stored?.positions ?? {};
+            if (position) positions[signature] = position;
+            const filters = { ...values, positions };
+            await storage.set({ [key]: filters });
+            resultFilters.set(id, filters);
+        });
+    }
+
+    async function openDatabase() {
+        if (!await chrome.permissions.request({ permissions: ["nativeMessaging"] })) {
+            throw new Error("Allow Forger to communicate with the local folder helper to open Explorer.");
+        }
+        const browser = navigator.brave ? "brave" : navigator.userAgent.includes("Edg/") ? "edge" : "chrome";
+        async function open(profile) {
+            try {
+                return await chrome.runtime.sendNativeMessage("com.forger.database", { browser, profile });
+            } catch (error) {
+                throw new Error(error.message + " Run windows/install-folder-helper.ps1 on Windows, then try again.");
+            }
+        }
+        let result = await open();
+        if (result.profiles) {
+            const profile = window.prompt("Choose a browser profile from this list:\n" + result.profiles.join("\n"), result.profiles[0]);
+            if (!profile) return;
+            result = await open(profile);
+        }
+        if (result.error) throw new Error(result.error);
+    }
+
     async function init() {
+        $("open-database").onclick = handle(openDatabase);
         resultsView.onUpdateBsr = updateBsr;
         resultsView.onReview = changeReview;
+        resultsView.onCodex = (id, decisions) => updateReview(id, review => {
+            review.codex = { ...review.codex, ...decisions };
+        });
+        resultsView.onSavePosition = saveResultFilters;
         $("skip-keywords").append(keywordSkips.createEditor().element);
         $("skipped-listings").append(skippedReview.element);
-        keywordSkips.subscribe(render);
         const state = await storage.get(null);
         useFilters(state[filterKey]);
         keywordLists = state[keywordListKey] || [];
@@ -942,6 +1034,8 @@
             if (key.startsWith(resultFilterPrefix)) resultFilters.set(key.slice(resultFilterPrefix.length), run);
             if (key.startsWith(reviewPrefix)) loadReview(key.slice(reviewPrefix.length), run);
         }
+        // Restore the view without starting background requests or resuming a paused scan.
+        active = saved.get(state[lastRunKey]) || [...saved.values()].sort((a, b) => b.started - a.started)[0];
         chrome.storage.onChanged.addListener((changes, area) => {
             if (area !== "local") return;
             if (changes[filterKey]) {
@@ -964,6 +1058,7 @@
                     const id = key.slice(resultFilterPrefix.length);
                     if (change.newValue) resultFilters.set(id, change.newValue);
                     else resultFilters.delete(id);
+                    resultsView.setPositions(id, change.newValue?.positions);
                     continue;
                 }
                 if (key.startsWith(namePrefix)) {
@@ -1034,17 +1129,10 @@
             event.preventDefault();
             if (!active) return;
             const { id } = active;
-            const runKey = prefix + id;
-            const filterKey = resultFilterPrefix + id;
-            const values = resultsView.readFilters();
             const status = $("result-filter-status");
             status.textContent = "";
             try {
-                await navigator.locks.request(filterKey, async () => {
-                    if (!(await storage.get(runKey))[runKey]) throw new Error("This saved run is unavailable.");
-                    await storage.set({ [filterKey]: values });
-                    resultFilters.set(id, values);
-                });
+                await saveResultFilters(id, resultsView.readFilters());
                 if (active?.id === id) status.textContent = "Filters saved.";
             } catch (error) {
                 if (active?.id === id) status.textContent = "Could not save filters. " + error.message;
@@ -1100,6 +1188,8 @@
         setInterval(showProgress, 1000);
         showFilters();
         await keywordSkips.ready();
+        keywordSkips.subscribe(render);
+        window.addEventListener("hashchange", showView);
         render();
     }
 

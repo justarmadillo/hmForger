@@ -97,6 +97,18 @@
         return [...new Set(text.split(",").map(phrase).filter(Boolean))].map(term => ` ${term} `);
     }
 
+    function repeatedWords(records) {
+        const counts = new Map();
+        for (const record of records) {
+            const cached = listingText(record);
+            // A word in both title and brand still excludes only one listing.
+            cached.uniqueWords ??= [...new Set(cached.fields.flat())];
+            for (const word of cached.uniqueWords) counts.set(word, (counts.get(word) || 0) + 1);
+        }
+        return [...counts].filter(([, count]) => count > 1)
+            .sort(([a, left], [b, right]) => right - left || a.localeCompare(b));
+    }
+
     function isExcluded(record, exclusions) {
         if (!exclusions.length) return false;
         const cached = listingText(record);
@@ -222,6 +234,6 @@
         };
     }
 
-    globalThis.productorKeywordSkips = { ready, matches, exclusionTerms, isExcluded, subscribe, createEditor, createReview,
+    globalThis.productorKeywordSkips = { ready, matches, exclusionTerms, isExcluded, repeatedWords, subscribe, createEditor, createReview,
         get revision() { return revision; } };
 })();
