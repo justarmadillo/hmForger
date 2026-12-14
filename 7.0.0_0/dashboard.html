@@ -60,7 +60,8 @@
                             </div>
                         </div>
                     </fieldset>
-                    <label class="choice"><input type="checkbox" id="spacing"> Use random page cooldowns</label>
+                    <label class="choice"><input type="checkbox" id="skip-sponsored-listings" checked> Skip sponsored listings</label>
+                    <label class="choice"><input type="checkbox" id="spacing" checked> Use random page cooldowns</label>
                     <button id="start-run" class="primary-button">Review search URLs</button>
                 </form>
             </section>
@@ -95,6 +96,7 @@
                     <button id="pause" type="button">Pause</button>
                     <button id="resume" type="button">Resume</button>
                     <button type="button" id="load-details" hidden>Resume listing details</button>
+                    <button type="button" id="retry-now" hidden>Retry now</button>
                     <label class="choice"><input id="fast-listing-checks" type="checkbox" autocomplete="off"> Fast mode (10 at a time)</label>
                     <a id="inspect" target="_blank" rel="noopener noreferrer">Open Amazon page</a>
                     <a id="inspect-listing" target="_blank" rel="noopener noreferrer" hidden>Inspect failed listing</a>
@@ -105,6 +107,7 @@
                 <div class="results-heading">
                     <h2 id="results-heading">Combined results <span id="count" role="status"></span></h2>
                     <div class="results-actions" id="results-actions" hidden>
+                        <button type="button" id="undo-remove" hidden>Undo last removal</button>
                         <button type="button" id="export-results">Export CSV</button>
                     </div>
                 </div>
@@ -128,13 +131,18 @@
                     <div class="result-filter-toggles">
                         <label class="choice"><input id="hide-unranked" type="checkbox"> Only listings with BSR</label>
                         <label class="choice"><input id="hide-sponsored" type="checkbox"> Hide sponsored-only listings</label>
-                        <button type="reset">Reset filters</button>
+                        <label class="choice"><input id="favorites-only" type="checkbox"> Favorites only</label>
+                        <span class="result-filter-actions">
+                            <button type="submit">Save filters</button>
+                            <button type="reset">Reset filters</button>
+                        </span>
+                        <span id="result-filter-status" role="status"></span>
                     </div>
                 </form>
                 <p id="empty">Start a run or select a saved run to see products.</p>
                 <div class="table-wrap" id="results" hidden>
                     <table>
-                        <thead><tr><th scope="col">Product</th><th scope="col">Price</th><th scope="col">BSR</th><th scope="col">Date added</th><th scope="col">Bought in past month</th><th scope="col">Matched keywords</th></tr></thead>
+                        <thead><tr><th scope="col">Product</th><th scope="col">Price</th><th scope="col">BSR</th><th scope="col">Date added</th><th scope="col">Bought in past month</th><th scope="col">Matched keywords</th><th scope="col">Review</th></tr></thead>
                         <tbody id="products"></tbody>
                     </table>
                 </div>
@@ -190,11 +198,24 @@
 </dialog>
 <dialog id="image-preview" aria-labelledby="preview-title">
     <form method="dialog">
-        <h2 id="preview-title"></h2>
+        <button type="button" id="back-preview" aria-keyshortcuts="ArrowLeft">← Back</button>
+        <button type="button" id="next-preview" aria-keyshortcuts="ArrowRight">Next →</button>
+        <button type="button" id="favorite-preview" aria-keyshortcuts="F">☆ Favorite</button>
+        <button type="button" id="remove-preview" aria-keyshortcuts="R Delete">Remove</button>
+        <button type="button" id="undo-preview" aria-keyshortcuts="Control+Z Meta+Z" title="Undo last removal" disabled>Undo</button>
         <button aria-label="Close preview">Close</button>
     </form>
-    <img id="preview-image" alt="">
+    <h2 id="preview-title" aria-live="polite"></h2>
+    <div class="preview-details" aria-live="polite">
+        <span>BSR <strong id="preview-bsr"></strong></span>
+        <span>Date added <strong id="preview-date"></strong></span>
+    </div>
+    <a id="preview-product" target="_blank" rel="noopener noreferrer">
+        <img id="preview-image" alt="">
+        <span>Open product on Amazon ↗</span>
+    </a>
     <p id="preview-error" role="status" hidden>Image unavailable.</p>
+    <small>← → Browse · F Favorite · R or Delete Remove · Ctrl+Z Undo · Esc Close</small>
 </dialog>
 </body>
 </html>

@@ -5,6 +5,8 @@
     const storage = chrome.storage.local;
     const prefix = "forger.dashboard.run.";
     const namePrefix = "forger.dashboard.run-name.";
+    const resultFilterPrefix = "forger.dashboard.result-filters.";
+    const reviewPrefix = "forger.dashboard.review.";
     const filterKey = "forger.dashboard.filters";
     const keywordListKey = "forger.dashboard.keyword-lists";
     const lock = "forger-dashboard-scan";
@@ -24,7 +26,9 @@
     let active;
     let controller;
     let job;
+    let retryImmediately;
     let checkingAsin;
+    let checkingRetry;
     let pendingDeleteId;
     let pendingRenameId;
     const running = () => Boolean(job);
@@ -34,6 +38,9 @@
     const selections = new Set(defaults.map(filter => filter.id));
     const saved = new Map();
     const runNames = new Map();
+    const resultFilters = new Map();
+    const reviews = new Map();
+    const resultsView = globalThis.productorDashboardResults;
 
     function element(tag, label) {
         const node = document.createElement(tag);
@@ -335,6 +342,8 @@
         if (active?.id === id) active = undefined;
         saved.delete(id);
         runNames.delete(id);
+        resultFilters.delete(id);
+        reviews.delete(id);
     }
 
     function updateText(id, value) {
@@ -354,7 +363,7 @@
         const total = run.keywords.length * pagesPerKeyword;
         const current = run.index * pagesPerKeyword + run.page - run.from;
         const seconds = Math.ceil((run.waitUntil - Date.now()) / 1000);
-        const retry = run.detailRetry;
+        const retry = checkingRetry || sharedListingRetry(run);
         const waiting = Math.ceil((retry?.waitUntil - Date.now()) / 1000);
         const state = job === "search" ? (seconds > 0 ? "Search cooldown" : "Searching") :
             job === "details" ? (waiting > 0 ? "Listing cooldown" : "Checking listings") :
@@ -378,10 +387,13 @@
         if (currentAsin) detailText += " · " + currentAsin;
         if (job === "details" && waiting > 0) detailText += " · Next request in " + waiting + " s";
         if (retry?.error) detailText += " · " + retry.error;
+        const queuedTimeouts = run.detailRetries?.filter(item => item.listingCooldown && !item.blocked && item !== retry).length;
+        if (queuedTimeouts) detailText += " · " + queuedTimeouts + " queued for retry";
         if (detailsTimedOut) detailText += " · " + detailsTimedOut + " timed out and can be retried";
         updateText("detail-status", detailText);
 
         $("pause").hidden = !running();
+        $("retry-now").hidden = !retryImmediately && !listingTimeoutAvailableToRetryNow(run);
         $("resume").hidden = running() || run.done;
         $("inspect").hidden = running() || run.done;
         if (!$("inspect").hidden) $("inspect").href = searchUrl(run.market, run.keywords[run.index], run.page, run.filters, run.price).href;
@@ -421,21 +433,23 @@
                 if (!listingNeedsDetails(product)) {
                     detailsDone++;
                 } else if (keywordSkips.matches(product).length) {
-                    detailsTotal--;
-                    if (listingNeedsCoreDetails(product)) skipped.push(product);
+                    skipped.push(product);
                 } else if (product.detailTimedOut) {
                     detailsTimedOut++;
                 }
             }
+            detailsTotal -= skipped.length;
             skippedReview.update(skipped);
             $("run-settings").textContent = [markets[run.market], "Pages " + run.from + "–" + run.to,
-                ...describePrice(run.price), ...run.filters.map(filter => filter.name)].join(" · ");
+                ...describePrice(run.price), ...run.filters.map(filter => filter.name),
+                ...(run.skipSponsored ? ["Skip sponsored listings"] : [])].join(" · ");
             $("queue").replaceChildren(...run.keywords.map((term, index) => element("li", term + " · " +
                 (index < run.index ? run.empty.includes(index) ? "No results" : "Finished" :
                     index === run.index ? "Page " + run.page : "Waiting"))));
             showProgress();
         }
-        globalThis.productorDashboardResults.render(active, new Set(skipped.map(product => product.asin)));
+        resultsView.render(active, new Set(skipped.map(product => product.asin)), resultFilters.get(active?.id),
+            reviews.get(active?.id));
         showSaved();
     }
 
@@ -444,25 +458,57 @@
         saved.set(run.id, run);
     }
 
-    function wait(until, signal) {
-        if (until <= Date.now()) return Promise.resolve();
+    function restoreRun(run) {
+        if (!run?.detailRetry && !run?.detailRetries?.length) return run;
+        const retries = run.detailRetries || [run.detailRetry, ...(run.detailRetryQueue || [])];
+        run.detailRetries = retries.filter(retry => {
+            const product = run.products[retry.asin];
+            if (!product || !listingNeedsDetails(product)) return false;
+            // Older saves kept client timeouts at the head of the listing queue.
+            retry.listingCooldown ??= !/\(HTTP \d+\)$/i.test(retry.error) &&
+                listingTimedOut({ message: retry.error });
+            delete product.detailTimedOut;
+            return true;
+        });
+        delete run.detailRetry;
+        delete run.detailRetryQueue;
+        return run;
+    }
+
+    function waitForCooldown(state, signal) {
+        const remaining = state.waitUntil - Date.now();
+        if (remaining <= 0) return Promise.resolve();
         return new Promise((resolve, reject) => {
             signal.throwIfAborted();
-            const abort = () => {
+            function cleanup() {
                 clearTimeout(timer);
-                reject(signal.reason);
-            };
-            const timer = setTimeout(() => {
                 signal.removeEventListener("abort", abort);
+                retryImmediately = undefined;
+                showProgress();
+            }
+            function abort() {
+                cleanup();
+                reject(signal.reason);
+            }
+            const timer = setTimeout(() => {
+                cleanup();
                 resolve();
-            }, Math.min(until - Date.now(), 2_147_000_000));
+            }, Math.min(remaining, 2_147_000_000));
             signal.addEventListener("abort", abort, { once: true });
+            if (state.error) {
+                retryImmediately = () => {
+                    state.waitUntil = 0;
+                    cleanup();
+                    resolve();
+                };
+                showProgress();
+            }
         });
     }
 
     async function collect(run, signal) {
         while (!run.done) {
-            while (run.waitUntil > Date.now()) await wait(run.waitUntil, signal);
+            while (run.waitUntil > Date.now()) await waitForCooldown(run, signal);
             signal.throwIfAborted();
             const keyword = run.keywords[run.index];
             const url = searchUrl(run.market, keyword, run.page, run.filters, run.price);
@@ -473,10 +519,13 @@
                     signal: requestSignal, credentials: "include", cache: "reload",
                 });
                 result = globalThis.productorSearchPage.parseSearchPage(html, url, run.page);
-                const fingerprint = result.records.map(record => record.asin).join(",");
+                const fingerprint = result.records.map(record =>
+                    run.skipSponsored && record.isAdvertising ? "*" + record.asin : record.asin).join(",");
+                // Amazon can show the same ads on multiple pages.
+                const onlySponsored = run.skipSponsored && result.records.every(record => record.isAdvertising);
                 if ((!result.selectedPage && run.page > 1 && !result.noResults) ||
                     (result.selectedPage && result.selectedPage !== run.page) ||
-                    (fingerprint && run.fingerprints.includes(fingerprint))) {
+                    (fingerprint && !onlySponsored && run.fingerprints.includes(fingerprint))) {
                     throw new Error("Amazon did not return the requested page.");
                 }
                 if (!result.records.length && !result.noResults) throw new Error("Amazon results could not be read.");
@@ -491,6 +540,7 @@
             }
             for (const record of result.records) {
                 const { asin, title, url: productUrl, purchases, image, previewImage, isAdvertising, priceCents } = record;
+                if (run.skipSponsored && isAdvertising) continue;
                 const product = run.products[asin] ||= { asin, title, url: productUrl, purchases, keywords: [] };
                 product.brand ||= record.brand;
                 product.image ||= image;
@@ -524,16 +574,8 @@
             !Number.isSafeInteger(product.priceCents) && !product.details?.priceChecked;
     }
 
-    function listingNeedsCoreDetails(product) {
-        return !product.details || listingNeedsPrice(product);
-    }
-
-    function listingNeedsBrand(product) {
-        return !product.brand && !product.details?.brandChecked;
-    }
-
     function listingNeedsDetails(product) {
-        return listingNeedsCoreDetails(product) || listingNeedsBrand(product);
+        return !product.details || listingNeedsPrice(product);
     }
 
     function listingReadyToCheck(product) {
@@ -541,7 +583,7 @@
     }
 
     function canAutomaticallyCheckDetails(run) {
-        return run?.done && !run.detailsPaused && !run.detailRetry?.blocked &&
+        return run?.done && !run.detailsPaused && !sharedListingRetry(run)?.blocked &&
             Object.values(run.products).some(product => !product.detailTimedOut && listingReadyToCheck(product));
     }
 
@@ -563,8 +605,8 @@
             });
             const request = chrome.runtime.sendMessage({ cmd: "researchProductBasics", reportErrors: true, data: {
                 asin: product.asin, rangeScan: true, forceFresh,
-                includeImage: !product.image && listingNeedsCoreDetails(product),
-                includePrice: listingNeedsPrice(product), includeBrand: listingNeedsBrand(product),
+                includeImage: !product.image, includePrice: listingNeedsPrice(product),
+                includeBrand: !product.brand && !product.details?.brandChecked,
             } });
             return await Promise.race([interruption, request]);
         } finally {
@@ -580,21 +622,19 @@
             product.details = { ...product.details, priceChecked: true, brandChecked: true };
         } else if (response?.result && !response?.error) {
             const { title, brand, rank, publishedDate, publishedDateInt, image, priceCents } = response.result;
-            if (listingNeedsCoreDetails(product)) {
-                const previous = product.details;
-                if (title?.trim()) product.title = title.trim();
-                product.details = {
-                    ...previous,
-                    rank: rank || previous?.rank,
-                    publishedDate: publishedDate || previous?.publishedDate,
-                    publishedDateInt: publishedDateInt || previous?.publishedDateInt,
-                    priceChecked: true,
-                };
-                if (Number.isSafeInteger(priceCents)) product.priceCents ??= priceCents;
-                product.image ||= globalThis.productorSearchPage.amazonImageUrl(image);
-            }
+            const previous = product.details;
+            if (title?.trim()) product.title = title.trim();
+            product.details = {
+                ...previous,
+                rank: rank || previous?.rank,
+                publishedDate: publishedDate || previous?.publishedDate,
+                publishedDateInt: publishedDateInt || previous?.publishedDateInt,
+                priceChecked: true,
+                brandChecked: true,
+            };
+            if (Number.isSafeInteger(priceCents)) product.priceCents ??= priceCents;
+            product.image ||= globalThis.productorSearchPage.amazonImageUrl(image);
             product.brand = globalThis.productorBrandName(brand) || product.brand;
-            product.details.brandChecked = true;
         } else {
             throw Object.assign(new Error(response?.error?.message || "Listing details could not be loaded."),
                 { name: response?.error?.name || "Error", status: response?.error?.status, retryAfter: response?.error?.retryAfter });
@@ -604,14 +644,26 @@
 
     function recordListingRetry(retry, error) {
         retry.timeouts = listingTimedOut(error) ? (retry.timeouts || 0) + 1 : 0;
+        retry.listingCooldown = retry.timeouts > 0 && error.status == null && !error.retryAfter;
         applyRetry(retry, error);
     }
 
-    function advanceDetailRetry(run) {
-        const next = run.detailRetryQueue?.shift();
-        if (next) run.detailRetry = next;
-        else delete run.detailRetry;
-        if (!run.detailRetryQueue?.length) delete run.detailRetryQueue;
+    function sharedListingRetry(run) {
+        return run.detailRetries?.find(retry => !retry.listingCooldown || retry.blocked);
+    }
+
+    function nextListingTimeout(run) {
+        let next;
+        for (const retry of run.detailRetries || []) {
+            if (retry.listingCooldown && !retry.blocked && (!next || retry.waitUntil < next.waitUntil)) next = retry;
+        }
+        return next;
+    }
+
+    function listingTimeoutAvailableToRetryNow(run) {
+        if (!run || job !== "details" || checkingRetry || sharedListingRetry(run)) return;
+        const next = nextListingTimeout(run);
+        if (next?.waitUntil > Date.now()) return next;
     }
 
     function runListingBatch(products, start, signal) {
@@ -666,7 +718,7 @@
         const outcomes = await runListingBatch(products, start, signal);
         checkingAsin = undefined;
 
-        const retries = [];
+        const sharedRetries = [];
         let checked = false;
         let cooldown = 0;
         for (const [index, outcome] of outcomes.entries()) {
@@ -674,26 +726,32 @@
             if (outcome.status === "fulfilled") {
                 checked = true;
             } else if (!signal.aborted || outcome.reason !== signal.reason) {
-                const retry = { asin: products[start + index].asin, failures: 0 };
+                const product = products[start + index];
+                const retry = { asin: product.asin, failures: 0 };
+                delete product.detailTimedOut;
                 recordListingRetry(retry, outcome.reason);
-                cooldown = Math.max(cooldown, retry.waitUntil, outcome.reason.retryAfter || 0);
-                retries.push(retry);
+                if (retry.listingCooldown) {
+                    run.detailRetries.push(retry);
+                } else {
+                    cooldown = Math.max(cooldown, retry.waitUntil, outcome.reason.retryAfter || 0);
+                    sharedRetries.push(retry);
+                }
             }
         }
-        // Finish the batch before deciding whether a failure requires a scan-wide pause or cooldown.
-        retries.sort((left, right) => Number(right.blocked) - Number(left.blocked));
-        for (const retry of retries) retry.waitUntil = cooldown;
-        run.detailRetryQueue = retries;
-        advanceDetailRetry(run);
+        // Failures requiring a scan-wide pause or cooldown take priority over listing timeouts.
+        sharedRetries.sort((left, right) => Number(right.blocked) - Number(left.blocked));
+        for (const retry of sharedRetries) retry.waitUntil = cooldown;
+        run.detailRetries.push(...sharedRetries);
         return { checked, count: outcomes.length };
     }
 
     async function collectDetails(run, signal, includeDeferred) {
+        const retries = run.detailRetries ??= [];
         const deferredThisRun = new Set();
         function pendingProducts() {
             const pending = [];
             const deferred = [];
-            const retrying = new Set([run.detailRetry?.asin, ...(run.detailRetryQueue || []).map(retry => retry.asin)]);
+            const retrying = new Set(retries.map(retry => retry.asin));
             for (const product of Object.values(run.products)) {
                 if (retrying.has(product.asin) || !listingNeedsDetails(product) || deferredThisRun.has(product.asin)) continue;
                 if (!product.detailTimedOut) pending.push(product);
@@ -703,48 +761,59 @@
         }
         let products = pendingProducts();
         let revision = keywordSkips.revision;
-        if (run.detailRetry?.blocked) {
-            Object.assign(run.detailRetry, { blocked: false, failures: 0, timeouts: 0 });
+        const blocked = sharedListingRetry(run);
+        if (blocked?.blocked) {
+            Object.assign(blocked, { blocked: false, failures: 0, timeouts: 0, listingCooldown: false });
         }
 
         let start = 0;
+        let retriedTimeoutSinceBatch = false;
         let deferredSinceLastSuccess = false;
-        while (run.detailRetry || start < products.length || revision !== keywordSkips.revision) {
+        while (retries.length || start < products.length || revision !== keywordSkips.revision) {
             signal.throwIfAborted();
             if (revision !== keywordSkips.revision) {
                 products = pendingProducts();
                 revision = keywordSkips.revision;
                 start = 0;
             }
-            const retry = run.detailRetry;
+            let retry = sharedListingRetry(run);
+            if (!retry) {
+                const timeout = nextListingTimeout(run);
+                // Give new listings a batch between scheduled timeout retries.
+                if (start >= products.length || (!retriedTimeoutSinceBatch && timeout?.waitUntil <= Date.now())) retry = timeout;
+            }
             if (retry) {
                 const product = run.products[retry.asin];
-                while (product && retry.waitUntil > Date.now()) await wait(retry.waitUntil, signal);
+                checkingRetry = retry;
+                showProgress();
+                while (retry.waitUntil > Date.now() && product && listingReadyToCheck(product)) await waitForCooldown(retry, signal);
+                let removeRetry = false;
                 if (!product || !listingReadyToCheck(product)) {
-                    advanceDetailRetry(run);
-                    await save(run);
-                    render();
-                    if (run.detailRetry?.blocked) return;
-                    continue;
-                }
-                try {
-                    const forceFresh = product.detailTimedOut === true || retry.timeouts > 0 || listingTimedOut({ message: retry.error });
-                    await checkListing(product, signal, forceFresh);
-                    deferredSinceLastSuccess = false;
-                    advanceDetailRetry(run);
-                } catch (error) {
-                    signal.throwIfAborted();
-                    recordListingRetry(retry, error);
-                    // Try another listing after an isolated timeout. A second exhausted listing pauses the run.
-                    if (retry.blocked && retry.timeouts >= maxFailures && !deferredSinceLastSuccess) {
-                        product.detailTimedOut = true;
-                        deferredThisRun.add(product.asin);
-                        deferredSinceLastSuccess = true;
-                        advanceDetailRetry(run);
+                    removeRetry = true;
+                } else {
+                    if (retry.listingCooldown) retriedTimeoutSinceBatch = true;
+                    try {
+                        const forceFresh = retry.timeouts > 0 || listingTimedOut({ message: retry.error });
+                        await checkListing(product, signal, forceFresh);
+                        deferredSinceLastSuccess = false;
+                        removeRetry = true;
+                    } catch (error) {
+                        signal.throwIfAborted();
+                        recordListingRetry(retry, error);
+                        // Try another listing after an exhausted timeout. A second one without a success pauses the run.
+                        if (retry.blocked && retry.timeouts >= maxFailures && !deferredSinceLastSuccess) {
+                            product.detailTimedOut = true;
+                            deferredThisRun.add(product.asin);
+                            deferredSinceLastSuccess = true;
+                            removeRetry = true;
+                        }
                     }
                 }
+                if (removeRetry) retries.splice(retries.indexOf(retry), 1);
+                checkingRetry = undefined;
             } else {
                 if (start >= products.length) break;
+                retriedTimeoutSinceBatch = false;
                 const batch = await checkListingBatch(run, products, start, signal);
                 start += batch.count;
                 if (batch.checked) deferredSinceLastSuccess = false;
@@ -752,7 +821,7 @@
             }
             await save(run);
             render();
-            if (run.detailRetry?.blocked) return;
+            if (sharedListingRetry(run)?.blocked) return;
         }
     }
 
@@ -777,7 +846,7 @@
     }
 
     async function scanLockedRun(run, { fresh = false, mode = "search", automatic = false }) {
-        const stored = fresh ? run : (await storage.get(prefix + run.id))[prefix + run.id];
+        const stored = fresh ? run : restoreRun((await storage.get(prefix + run.id))[prefix + run.id]);
         if (automatic && !canAutomaticallyCheckDetails(stored)) return;
         active = stored;
         if (!active || (mode === "search" && active.done)) return render();
@@ -808,13 +877,34 @@
                 await save(active);
             }
         } finally {
+            checkingRetry = undefined;
             job = undefined;
             controller = undefined;
             render();
         }
     }
 
+    function loadReview(id, value) {
+        if (!value) return reviews.delete(id);
+        reviews.set(id, { removed: new Set(value.removed), favorites: new Set(value.favorites) });
+    }
+
+    async function changeReview(id, asin, list, selected) {
+        // Share the results lock with run deletion. Scans can keep updating the product records.
+        await navigator.locks.request(resultFilterPrefix + id, async () => {
+            if (!await storage.getBytesInUse(prefix + id)) throw new Error("This saved run is unavailable.");
+            const key = reviewPrefix + id;
+            const review = (await storage.get(key))[key] || {};
+            const entries = new Set(review[list]);
+            if (selected) entries.add(asin);
+            else entries.delete(asin);
+            review[list] = [...entries];
+            await storage.set({ [key]: review });
+        });
+    }
+
     async function init() {
+        resultsView.onReview = changeReview;
         $("skip-keywords").append(keywordSkips.createEditor().element);
         $("skipped-listings").append(skippedReview.element);
         keywordSkips.subscribe(render);
@@ -822,8 +912,10 @@
         useFilters(state[filterKey]);
         keywordLists = state[keywordListKey] || [];
         for (const [key, run] of Object.entries(state)) {
-            if (key.startsWith(prefix) && run?.market === us) saved.set(run.id, run);
+            if (key.startsWith(prefix) && run?.market === us) saved.set(run.id, restoreRun(run));
             if (key.startsWith(namePrefix) && typeof run === "string") runNames.set(key.slice(namePrefix.length), run);
+            if (key.startsWith(resultFilterPrefix)) resultFilters.set(key.slice(resultFilterPrefix.length), run);
+            if (key.startsWith(reviewPrefix)) loadReview(key.slice(reviewPrefix.length), run);
         }
         chrome.storage.onChanged.addListener((changes, area) => {
             if (area !== "local") return;
@@ -837,6 +929,18 @@
             }
             let changed = false;
             for (const [key, change] of Object.entries(changes)) {
+                if (key.startsWith(reviewPrefix)) {
+                    const id = key.slice(reviewPrefix.length);
+                    loadReview(id, change.newValue);
+                    if (active?.id === id) changed = true;
+                    continue;
+                }
+                if (key.startsWith(resultFilterPrefix)) {
+                    const id = key.slice(resultFilterPrefix.length);
+                    if (change.newValue) resultFilters.set(id, change.newValue);
+                    else resultFilters.delete(id);
+                    continue;
+                }
                 if (key.startsWith(namePrefix)) {
                     const id = key.slice(namePrefix.length);
                     if (change.newValue) runNames.set(id, change.newValue);
@@ -847,7 +951,7 @@
                 if (!key.startsWith(prefix)) continue;
                 const id = key.slice(prefix.length);
                 if (running() && active?.id === id) continue;
-                const run = change.newValue;
+                const run = restoreRun(change.newValue);
                 if (!run && (saved.has(id) || active?.id === id)) forgetRun(id);
                 else if (run?.market === us) {
                     saved.set(id, run);
@@ -886,7 +990,7 @@
             }
             const chosen = filters.filter(filter => selections.has(filter.id));
             const price = readPrice();
-            const run = { keywords, market: us, filters: chosen, price,
+            const run = { keywords, market: us, filters: chosen, price, skipSponsored: $("skip-sponsored-listings").checked,
                 from, to, page: from, index: 0, products: {}, empty: [], fingerprints: [], waitUntil: 0,
                 failures: 0, spacing: $("spacing").checked, done: false, blocked: false };
             showSearchReview(run);
@@ -901,6 +1005,26 @@
         });
         $("resume").onclick = handle(() => scan(active));
         $("load-details").onclick = handle(() => scan(active, { mode: "details" }));
+        $("result-filters").onsubmit = async event => {
+            event.preventDefault();
+            if (!active) return;
+            const { id } = active;
+            const runKey = prefix + id;
+            const filterKey = resultFilterPrefix + id;
+            const values = resultsView.readFilters();
+            const status = $("result-filter-status");
+            status.textContent = "";
+            try {
+                await navigator.locks.request(filterKey, async () => {
+                    if (!(await storage.get(runKey))[runKey]) throw new Error("This saved run is unavailable.");
+                    await storage.set({ [filterKey]: values });
+                    resultFilters.set(id, values);
+                });
+                if (active?.id === id) status.textContent = "Filters saved.";
+            } catch (error) {
+                if (active?.id === id) status.textContent = "Could not save filters. " + error.message;
+            }
+        };
         $("rename-run").onclose = handle(async event => {
             const id = pendingRenameId;
             pendingRenameId = undefined;
@@ -930,7 +1054,9 @@
             await navigator.locks.request(prefix + id, { ifAvailable: true }, async lease => {
                 if (!lease) throw new Error("Pause the run before deleting it.");
                 const nameKey = namePrefix + id;
-                await navigator.locks.request(nameKey, () => storage.remove([prefix + id, nameKey]));
+                const resultFilterKey = resultFilterPrefix + id;
+                await navigator.locks.request(nameKey, () => navigator.locks.request(resultFilterKey, () =>
+                    storage.remove([prefix + id, nameKey, resultFilterKey, reviewPrefix + id])));
                 forgetRun(id);
                 render();
                 $("saved-runs-title").focus();
@@ -938,6 +1064,14 @@
             });
         });
         $("pause").onclick = () => controller?.abort();
+        $("retry-now").onclick = () => {
+            if (retryImmediately) return retryImmediately();
+            const retry = listingTimeoutAvailableToRetryNow(active);
+            if (retry) {
+                retry.waitUntil = 0;
+                showProgress();
+            }
+        };
         setInterval(showProgress, 1000);
         showFilters();
         await keywordSkips.ready();

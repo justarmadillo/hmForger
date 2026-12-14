@@ -4,6 +4,11 @@
     const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
     const pageSize = 100;
     const form = $("result-filters");
+    const status = $("result-filter-status");
+    const filterFields = [
+        "find-product", "result-keyword", "result-sort", "exclude-words",
+        "result-date", "min-bought", "hide-unranked", "hide-sponsored", "favorites-only",
+    ].map($);
     const preview = $("image-preview");
     const previewImage = $("preview-image");
     const sort = $("result-sort");
@@ -15,6 +20,55 @@
     let page = 0;
     let filtered = [];
     let fallbackImage;
+    let removed = new Set();
+    let favorites = new Set();
+    let previewAsin;
+    let pendingUndo;
+
+    async function changeReview(asin, button, list, selected) {
+        if (!active || !asin || button.disabled) return;
+        button.disabled = true;
+        try {
+            await globalThis.productorDashboardResults.onReview(active.id, asin, list, selected);
+        } catch (error) {
+            if (pendingUndo === asin && list === "removed" && !selected) pendingUndo = undefined;
+            window.alert("Could not update the product list. " + error.message);
+        } finally {
+            button.disabled = button === $("undo-preview") && !removed.size;
+        }
+    }
+
+    function undoRemoval(event) {
+        if (!removed.size || pendingUndo) return;
+        pendingUndo = [...removed].at(-1);
+        changeReview(pendingUndo, event.currentTarget, "removed", false);
+    }
+    $("undo-remove").onclick = undoRemoval;
+    $("undo-preview").onclick = undoRemoval;
+    $("remove-preview").onclick = event => changeReview(previewAsin, event.currentTarget, "removed", true);
+    $("favorite-preview").onclick = event => changeReview(previewAsin, event.currentTarget, "favorites", !favorites.has(previewAsin));
+    function movePreview(step) {
+        const index = filtered.findIndex(product => product.asin === previewAsin);
+        if (index >= 0 && filtered[index + step]) showPreview(index + step);
+    }
+    $("back-preview").onclick = () => movePreview(-1);
+    $("next-preview").onclick = () => movePreview(1);
+    document.addEventListener("keydown", event => {
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "z") {
+            if (!removed.size || event.target.isContentEditable ||
+                event.target.closest?.("input, textarea, select") || (!preview.open && document.querySelector("dialog[open]"))) return;
+            event.preventDefault();
+            if (!event.repeat) $(preview.open ? "undo-preview" : "undo-remove").click();
+            return;
+        }
+        if (!preview.open || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "ArrowLeft") movePreview(-1);
+        else if (event.key === "ArrowRight") movePreview(1);
+        else if ((event.key === "Delete" || event.key.toLowerCase() === "r") && !event.repeat) $("remove-preview").click();
+        else if (event.key.toLowerCase() === "f" && !event.repeat) $("favorite-preview").click();
+        else return;
+        event.preventDefault();
+    });
 
     function text(tag, value) {
         const element = document.createElement(tag);
@@ -30,7 +84,9 @@
         const ranked = $("hide-unranked").checked || sort.value === "rocket";
         const hideSponsored = $("hide-sponsored").checked;
         const matched = keyword.value;
+        const favoritesOnly = $("favorites-only").checked;
         const matches = rows.filter(product => {
+            if (favoritesOnly && !favorites.has(product.asin)) return false;
             if (active?.price && Number.isSafeInteger(product.priceCents)) {
                 const { min, max } = active.price;
                 if ((min != null && product.priceCents < min) || (max != null && product.priceCents > max)) return false;
@@ -62,23 +118,49 @@
         return matches;
     }
 
-    function showPreview(product, thumbnail) {
-        fallbackImage = thumbnail;
+    function updatePreview(index) {
+        const { details, url, asin } = filtered[index];
+        $("preview-product").href = url || "https://www.amazon.com/dp/" + encodeURIComponent(asin);
+        const missing = details ? "—" : "Pending";
+        $("preview-bsr").textContent = details?.rank > 0 ? number.format(details.rank) : missing;
+        $("preview-date").textContent = details?.publishedDate || missing;
+        $("back-preview").disabled = index === 0;
+        $("next-preview").disabled = index === filtered.length - 1;
+        const favorite = favorites.has(previewAsin);
+        $("favorite-preview").textContent = favorite ? "★ Favorite" : "☆ Favorite";
+        $("favorite-preview").setAttribute("aria-pressed", String(favorite));
+    }
+
+    function showPreview(index) {
+        const product = filtered[index];
+        if (!product) return preview.close();
+        if (page !== Math.floor(index / pageSize)) {
+            page = Math.floor(index / pageSize);
+            showPage();
+        }
+        previewAsin = product.asin;
+        updatePreview(index);
+        fallbackImage = globalThis.productorSearchPage.amazonImageUrl(product.image || product.previewImage);
+        const source = globalThis.productorSearchPage.amazonImageUrl(product.previewImage) || fallbackImage;
         $("preview-title").textContent = globalThis.productorSearchPage.productLabel(product);
-        $("preview-error").hidden = true;
-        previewImage.hidden = false;
+        $("preview-error").hidden = Boolean(source);
+        previewImage.hidden = !source;
         previewImage.alt = product.title;
-        previewImage.src = globalThis.productorSearchPage.amazonImageUrl(product.previewImage) || thumbnail;
-        preview.showModal();
+        if (source) previewImage.src = source;
+        else previewImage.removeAttribute("src");
+        if (!preview.open) preview.showModal();
     }
 
     previewImage.addEventListener("error", () => {
         if (!preview.open) return;
-        if (previewImage.getAttribute("src") !== fallbackImage) previewImage.src = fallbackImage;
+        if (fallbackImage && previewImage.getAttribute("src") !== fallbackImage) previewImage.src = fallbackImage;
         else {
             previewImage.hidden = true;
             $("preview-error").hidden = false;
         }
+    });
+    preview.addEventListener("click", event => {
+        if (!event.target.closest("button, a")) preview.close();
     });
     preview.addEventListener("close", () => previewImage.removeAttribute("src"));
 
@@ -105,7 +187,7 @@
             image.addEventListener("error", () => trigger.replaceWith(missingThumbnail()), { once: true });
             image.src = thumbnail;
             trigger.append(image);
-            trigger.addEventListener("click", () => showPreview(product, thumbnail));
+            trigger.addEventListener("click", () => showPreview(filtered.indexOf(product)));
             content.append(trigger);
         } else {
             content.append(missingThumbnail());
@@ -138,6 +220,23 @@
             const purchases = text("td", product.purchases?.display || "—");
             if (product.purchases?.label) purchases.title = product.purchases.label;
             row.append(productCell(product), text("td", price), bsr, date, purchases, text("td", product.keywords.join(", ")));
+            const actions = document.createElement("td");
+            const buttons = document.createElement("div");
+            buttons.className = "review-buttons";
+            const favorite = text("button", favorites.has(product.asin) ? "★" : "☆");
+            favorite.type = "button";
+            favorite.className = "favorite-product";
+            favorite.setAttribute("aria-label", "Favorite " + product.title);
+            favorite.setAttribute("aria-pressed", String(favorites.has(product.asin)));
+            favorite.onclick = () => changeReview(product.asin, favorite, "favorites", !favorites.has(product.asin));
+            const remove = text("button", "Remove");
+            remove.type = "button";
+            remove.className = "remove-product";
+            remove.setAttribute("aria-label", "Remove " + product.title + " from this run");
+            remove.onclick = () => changeReview(product.asin, remove, "removed", true);
+            buttons.append(favorite, remove);
+            actions.append(buttons);
+            row.append(actions);
             rows.append(row);
         }
         $("products").replaceChildren(rows);
@@ -154,28 +253,62 @@
     }
 
     function refresh() {
-        const rows = active ? Object.values(active.products).filter(product => !skipped.has(product.asin)) : [];
+        const previewIndex = preview.open ? filtered.findIndex(product => product.asin === previewAsin) : -1;
+        const rows = active ? Object.values(active.products).filter(product =>
+            !skipped.has(product.asin) && !removed.has(product.asin)) : [];
         filtered = sortedRows(rows);
         const count = number.format(rows.length);
         $("count").textContent = !active ? "" : filtered.length === rows.length ? count :
             number.format(filtered.length) + " of " + count;
-        form.hidden = $("results-actions").hidden = !rows.length;
+        form.hidden = !rows.length;
+        $("results-actions").hidden = !rows.length && !removed.size;
+        $("undo-remove").hidden = !removed.size;
+        $("undo-preview").disabled = !removed.size;
         $("export-results").disabled = !filtered.length;
         $("empty").hidden = Boolean(filtered.length);
         $("empty").textContent = rows.length ? "No products match the result filters." :
+            removed.size ? "No products left to review." :
             skipped.size ? "All collected listings were skipped by keyword." : active ?
             "No products collected yet." : "Start a run or select a saved run to see products.";
         $("results").hidden = !filtered.length;
+        // Wait for the saved review to reach this tab before locating the restored row.
+        let restoredIndex = -1;
+        if (pendingUndo && !removed.has(pendingUndo)) {
+            restoredIndex = filtered.findIndex(product => product.asin === pendingUndo);
+            pendingUndo = undefined;
+            if (restoredIndex >= 0) page = Math.floor(restoredIndex / pageSize);
+        }
         showPage();
+        if (preview.open && restoredIndex >= 0) showPreview(restoredIndex);
+        else if (previewIndex >= 0) {
+            const current = filtered.findIndex(product => product.asin === previewAsin);
+            if (current < 0) showPreview(previewIndex);
+            else updatePreview(current);
+        }
     }
 
-    function render(run, skippedAsins = new Set()) {
+    function readFilters() {
+        return Object.fromEntries(filterFields.map(field => [
+            field.id, field.type === "checkbox" ? field.checked : field.value,
+        ]));
+    }
+
+    function render(run, skippedAsins, savedFilters, review) {
+        removed = review?.removed ?? new Set();
+        favorites = review?.favorites ?? new Set();
         skipped = skippedAsins;
         if (active?.id !== run?.id) {
+            pendingUndo = undefined;
+            if (preview.open) preview.close();
             page = 0;
             keyword.replaceChildren(new Option("All keywords", ""));
             for (const term of run?.keywords || []) keyword.add(new Option(term, term));
             form.reset();
+            for (const field of filterFields) {
+                const value = savedFilters?.[field.id];
+                if (field.type === "checkbox") field.checked = value === true;
+                else if (typeof value === "string") field.value = value;
+            }
         }
         active = run;
         refresh();
@@ -202,12 +335,15 @@
         download.click();
         setTimeout(() => URL.revokeObjectURL(address), 1000);
     };
-    function resetPage() { page = 0; refresh(); }
-    form.addEventListener("submit", event => event.preventDefault());
+    function resetPage() {
+        status.textContent = "";
+        page = 0;
+        refresh();
+    }
     form.addEventListener("input", resetPage);
     form.addEventListener("reset", () => queueMicrotask(resetPage));
     $("result-prev").onclick = () => { page--; showPage(); };
     $("result-next").onclick = () => { page++; showPage(); };
 
-    globalThis.productorDashboardResults = { render };
+    globalThis.productorDashboardResults = { render, readFilters };
 })();
